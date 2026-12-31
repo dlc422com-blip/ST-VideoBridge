@@ -7,7 +7,7 @@ function minimaxResolutions(region,model){
 
 /* Browser-only video engine. No server plugin, external package, or executable. */
 const browserEngine=(()=>{
-    const keys={fal:'',google:'',minimax:{cn:'',global:''}}, jobs=new Map(), blobs=new Map(), urls=new Map();
+    const keys={fal:'',google:'',minimax:{cn:'',global:''}}, jobs=new Map(), blobs=new Map(), urls=new Map(), remoteUrls=new Map();
     const pairs=Object.freeze({
         'fal-ai/wan/v2.7/text-to-video':'fal-ai/wan/v2.7/image-to-video',
         'minimax/h3/text-to-video':'minimax/h3/image-to-video',
@@ -68,6 +68,16 @@ const browserEngine=(()=>{
         else check(h==='fal.media'||h.endsWith('.fal.media')||h==='fal.run'||h.endsWith('.fal.run')||(h==='storage.googleapis.com'&&u.pathname.startsWith('/falserverless/')),'未识别的视频 CDN 地址');
         return u.href;
     }
+    function miniMedia(value){
+        check(typeof value==='string'&&value.length<=16384,'MiniMax 视频链接无效');
+        const url=approved(value,'minimax-media'),h=new URL(url).hostname;
+        check(['cdn.minimax.cn','cdn.minimax.io','cdn.minimaxi.com','cdn.hailuoai.com'].some(domain=>h===domain||h.endsWith('.'+domain)),'请使用 MiniMax 官方返回的视频 CDN 链接');
+        return url;
+    }
+    function taskID(value){
+        check(typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value),'请输入有效的 MiniMax 服务商任务 ID');
+        return value;
+    }
     async function web(url,{headers={},body,raw=false,timeout=45000}={}){
         let response;
         try{
@@ -122,26 +132,51 @@ const browserEngine=(()=>{
         }
         return {model:p.model,content,resolution,duration,ratio:reference?'adaptive':ratio,generate_audio};
     }
-    async function minimax(p,prompt,reference,job,key){
+    async function minimaxResult(p,job,key,taskId){
         const base=miniBase(p),headers={Authorization:'Bearer '+key};
-        const data=await web(base+'/v2/video_generation',{headers,body:minimaxBody(p,prompt,reference)});
-        const taskId=String(data.task_id??'');
-        check(/^[A-Za-z0-9_-]{1,128}$/.test(taskId),'MiniMax 未返回有效任务 ID；请查看官方任务历史，勿直接重试');
-        await update(job,{providerRequestId:taskId,message:'MiniMax 已接收任务'});
         const end=Date.now()+25*60000;
+        await update(job,{providerRequestId:taskID(taskId),phase:'query',message:'正在查询 MiniMax 已有任务'});
         while(Date.now()<end){
-            const d=await web(base+'/v2/query/video_generation/'+encodeURIComponent(taskId),{headers}),task=d.task??d;
+            let d;
+            try{d=await web(base+'/v2/query/video_generation/'+encodeURIComponent(taskId),{headers});}
+            catch(e){throw Error('【查询任务】'+e.message);}
+            const task=d.task??d;
             check(!task.id||String(task.id)===taskId,'MiniMax 返回的任务 ID 不匹配');
+            await update(job,{cloudStatus:String(task.status||'').slice(0,40),model:MINIMAX_MODELS.includes(task.model)?task.model:job.model});
             if(task.status==='succeeded'){
                 check(typeof task.content?.url==='string'&&task.content.url,'MiniMax 未返回视频文件');
-                return saveVideo(await web(approved(task.content.url,'minimax-media'),{raw:true,timeout:180000}));
+                const url=miniMedia(task.content.url);
+                // Signed URLs live only in this page's memory, not settings, chat or IndexedDB.
+                remoteUrls.set(job.id,url);
+                await update(job,{phase:'download',message:'云端视频已生成，可直接播放；正在尝试下载本地副本'});
+                try{
+                    const path=await saveVideo(await web(url,{raw:true,timeout:180000}));
+                    await update(job,{phase:'done'});return path;
+                }catch(e){
+                    // Browser CORS, network, redirects or size restrictions do not mean generation failed.
+                    // Do not echo signed URLs or non-provider response text.
+                    const msg=String(e?.message||'').startsWith('视频 API HTTP ')?String(e.message).slice(0,100):'浏览器无法读取视频文件（可能是 CDN 跨域、重定向、网络或文件大小限制）';
+                    await update(job,{phase:'download',message:'云端视频已生成；【下载】'+msg+'。可直接播放或在新标签页打开。'});
+                    return null;
+                }
             }
             const code=String(task.error?.code??'');
             check(!['failed','cancelled'].includes(task.status),'MiniMax 任务失败或取消'+(/^\d{1,8}$/.test(code)?'（错误码 '+code+'）':'')+'，请查看官方任务历史');
             check(['queued','running'].includes(task.status),'MiniMax 返回未知任务状态，请查看官方任务历史');
             await update(job,{message:'MiniMax: '+(task.status==='running'?'生成中':'排队中')});await wait(5000);
         }
-        throw Error('MiniMax 任务等待超时；请先查看官方任务历史，勿重复提交');
+        throw Error('【查询任务】等待超时；稍后可恢复同一任务，不要重复提交');
+    }
+    async function minimax(p,prompt,reference,job,key){
+        const base=miniBase(p),headers={Authorization:'Bearer '+key};
+        await update(job,{phase:'submit'});
+        let data;
+        try{data=await web(base+'/v2/video_generation',{headers,body:minimaxBody(p,prompt,reference)});}
+        catch(e){throw Error('【提交任务】'+e.message);}
+        const taskId=String(data.task_id??'');
+        check(/^[A-Za-z0-9_-]{1,128}$/.test(taskId),'MiniMax 未返回有效任务 ID；请查看官方任务历史，勿直接重试');
+        await update(job,{providerRequestId:taskId,message:'MiniMax 已接收任务'});
+        return minimaxResult(p,job,key,taskId);
     }
     async function fal(p,prompt,reference,job,key){
         const headers={Authorization:'Key '+key},opts={...p.options};
@@ -293,16 +328,20 @@ const browserEngine=(()=>{
                 await update(job,{...await merge(p.paths,job),status:'done',message:'浏览器长视频合成完成'});return;
             }
             const generate=p.provider==='minimax'?minimax:p.provider==='fal'?fal:google;
-            if(kind==='single'){
-                const path=await generate(p,p.prompt,null,job,key);
-                await update(job,{path,status:'done',message:'视频已生成'});return;
+            if(kind==='single'||kind==='recover'){
+                const path=kind==='recover'?await minimaxResult(p,job,key,p.taskId):await generate(p,p.prompt,null,job,key);
+                if(path)await update(job,{path,status:'done',message:'视频已生成并保存至本地'});
+                else await update(job,{status:'remote'}); // Cloud succeeded, local download unavailable.
+                return;
             }
             let reference=null;
             for(let i=0;i<p.shots.length;i++){
-                await update(job,{stage:i+1,providerRequestId:'',message:'正在生成第 '+(i+1)+' / '+p.shots.length+' 段'});
+                remoteUrls.delete(job.id);
+                await update(job,{stage:i+1,providerRequestId:'',cloudStatus:'',message:'正在生成第 '+(i+1)+' / '+p.shots.length+' 段'});
                 const options={...p.options,duration:p.provider==='google'?p.seconds+'s':p.model.startsWith('bytedance/')?String(p.seconds):p.seconds};
                 for(const k of ['image_url','end_image_url','video_url','image_urls'])delete options[k];
                 const path=await generate({...p,options},(p.continuity+'\nSHOT '+(i+1)+': '+p.shots[i]).trim().slice(0,4500),reference,job,key);
+                if(!path)throw Error(job.message+' 连续分镜已暂停，恢复或导入该段后可手动合成；未提交后续段。');
                 // Preserve paid clips before decoding, even if the browser cannot seek/merge them.
                 const part={index:i+1,path,providerRequestId:job.providerRequestId||''};
                 await update(job,{parts:[...job.parts,part],completed:i+1});
@@ -339,15 +378,33 @@ const browserEngine=(()=>{
             if(!jobs.has(j)&&['queued','running'].includes(job.status))job={...job,status:'interrupted',message:'网页已刷新或关闭；云端可能仍在运行，请查看服务商记录，不要重复提交。'};
             for(const part of job.parts||[])await videoUrl(part.path).catch(()=>{});
             if(job.path)await videoUrl(job.path).catch(()=>{});
-            return {...job,storageWarning};
+            return {...job,remoteUrl:remoteUrls.get(j)||null,storageWarning};
         }
-        check(['/jobs','/sequence','/merge'].includes(path),'未知请求');
+        if(path==='/remote-link'){
+            const url=miniMedia(p?.url),region=miniRegion(p);
+            const serviceId=p.taskId?taskID(p.taskId):'';
+            const job={id:id(),provider:'minimax',region,providerRequestId:serviceId,status:'remote',cloudStatus:'',message:'手动添加的官方视频链接（未查询生成状态）',total:1,completed:0,parts:[]};
+            remoteUrls.set(job.id,url);jobs.set(job.id,job);await update(job,{});
+            return{id:job.id};
+        }
+        if(path==='/import-video'){
+            const b=p?.blob;
+            check(b instanceof Blob&&/^video\/(mp4|webm|quicktime)$/.test(b.type),'请选择 MP4、WebM 或 MOV 视频文件');
+            const localPath=await saveVideo(b);
+            const job={id:id(),status:'done',provider:'import',path:localPath,total:1,completed:1,parts:[],message:'手动导入本地视频'};
+            jobs.set(job.id,job);await update(job,{});return{id:job.id};
+        }
+        check(['/jobs','/sequence','/merge','/recover'].includes(path),'未知请求');
         check(![...jobs.values()].some(j=>['queued','running'].includes(j.status)),'请等待当前任务处理完成');
-        const kind=path==='/jobs'?'single':path==='/sequence'?'sequence':'merge';
+        const kind=path==='/recover'?'recover':path==='/jobs'?'single':path==='/sequence'?'sequence':'merge';
         if(kind==='merge'){
             check(Array.isArray(p?.paths)&&p.paths.length>=2&&p.paths.length<=40&&p.paths.every(x=>typeof x==='string'&&pattern.test(x)),'请选择 2–40 段有效视频');
             check(mediaReady(),'浏览器不支持视频合成');
             for(const path of p.paths)await getBlob(path);
+        }else if(kind==='recover'){
+            check(obj(p)&&p.provider==='minimax','当前任务恢复仅支持 MiniMax 官方');
+            taskID(p.taskId);miniRegion(p);
+            check(getKey(p),'请在渠道方案选择对应地区并保存 MiniMax API Key');
         }else{
             validate(p);
             if(kind==='single')check(typeof p.prompt==='string'&&p.prompt.trim()&&p.prompt.length<=4500,'提示词无效');
@@ -359,13 +416,13 @@ const browserEngine=(()=>{
                 check(typeof p.continuity==='string'&&p.continuity.length<=1200&&typeof p.reference==='boolean','分镜参数无效');
             }
         }
-        if(kind!=='merge'&&p.provider==='minimax')minimaxBody(kind==='sequence'?{...p,options:{...p.options,duration:p.seconds}}:p,'预检',null);
-        const job={id:id(),status:'queued',total:p.shots?.length||p.paths?.length||1,completed:0,parts:[],message:'等待处理'};
+        if(['single','sequence'].includes(kind)&&p.provider==='minimax')minimaxBody(kind==='sequence'?{...p,options:{...p.options,duration:p.seconds}}:p,'预检',null);
+        const job={id:id(),provider:p.provider||'merge',region:p.provider==='minimax'?p.region:undefined,model:p.model,providerRequestId:kind==='recover'?p.taskId:'',status:'queued',total:p.shots?.length||p.paths?.length||1,completed:0,parts:[],message:'等待处理'};
         jobs.set(job.id,job);await update(job,{});
         const key=kind==='merge'?'':getKey(p);void work(job,p,kind,key);
         return{id:job.id};
     }
-    return {request,getBlob,videoUrl,cachedUrl:path=>urls.get(path)||null,ownsUrl:url=>[...urls.values()].includes(url),armAudio,recordType};
+    return {request,getBlob,videoUrl,cachedUrl:path=>urls.get(path)||null,ownsUrl:url=>[...urls.values()].includes(url), remoteUrl:id=>remoteUrls.get(id)||null, ownsRemote:url=>[...remoteUrls.values()].includes(url),armAudio,recordType};
 })();
 
 const FAL_SEQUENCE_MODELS=['fal-ai/wan/v2.7/text-to-video','minimax/h3/text-to-video','minimax/h3-max/text-to-video','bytedance/seedance-2.5/flash/text-to-video'];
@@ -402,7 +459,7 @@ const notify = (msg, error=false) => {
     if ($id('compact-status')) $id('compact-status').textContent=msg.split('\n')[0];
     if (activeJob && (error || busy)) {
         const row=historyRows().find(x=>x.id===activeJob);
-        if(row) {row.message=String(msg).split('\n')[0].slice(0,200); if(error&&!['done','interrupted'].includes(row.status))row.status='error'; renderHistory();}
+        if(row) {row.message=String(msg).split('\n')[0].slice(0,200); if(error&&!['done','remote','interrupted'].includes(row.status))row.status='error'; renderHistory();}
     }
     if (error) globalThis.toastr?.error(msg, '剧情视频生成器');
 };
@@ -533,7 +590,7 @@ function setBusy(value) {
     busy=value;
     if(dialog) dialog.dataset.busy=String(value);
     if($id('status-mini'))$id('status-mini').textContent=value?'正在处理':'就绪';
-    for (const id of ['extract','seq-plan','seq-run','seq-merge']) if ($id(id)) $id(id).disabled = value;
+    for (const id of ['extract','seq-plan','seq-run','seq-merge','recover-run','recover-play','recover-import']) if ($id(id)) $id(id).disabled = value;
     updateGenerationControls();
 }
 function normalizeMiniMax(s){
@@ -631,6 +688,25 @@ async function attach(t, path, prompt) {
     else notify('视频已添加，但这个酒馆版本缺少保存接口。请手动保存聊天。');
     return true;
 }
+function cloudFields(data){
+    const patch={};
+    if(typeof data?.providerRequestId==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(data.providerRequestId))patch.serviceTaskId=data.providerRequestId;
+    else if(data?.provider==='minimax'&&data.providerRequestId==='')patch.serviceTaskId='';
+    if(data?.provider==='minimax'||data?.region==='cn'||data?.region==='global'){
+        if(['cn','global'].includes(data.region))patch.region=data.region;
+        if(typeof data.cloudStatus==='string')patch.cloudStatus=data.cloudStatus;
+        if(typeof data.phase==='string')patch.phase=data.phase;
+    }
+    return patch;
+}
+function rememberCloud(id,data){
+    const row=historyRows().find(x=>x.id===id),fields=cloudFields(data);
+    if(row&&Object.entries(fields).some(([k,v])=>row[k]!==v))saveHistory({id,...fields});
+}
+function recoveryTaskId(row){
+    const value=row?.serviceTaskId||String(row?.message||'').match(/(?:服务商任务 ID|服务商任务ID)[:：]\s*([A-Za-z0-9_-]{1,128})/)?.[1];
+    return typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value)?value:'';
+}
 async function runVideo(t, prompt) {
     const s = settings();
     prompt=validatePromptResult(String(prompt)).slice(0,4500);
@@ -642,16 +718,23 @@ async function runVideo(t, prompt) {
     notify('正在提交视频生成任务…');
     const job=await request('/jobs',payload);
     activeJob=job.id;
-    saveHistory({id:job.id, provider:payload.provider, model:payload.model, status:'running', time:Date.now(), floor:t.chat.indexOf(t.m)+1,message:'已提交'});
+    saveHistory({id:job.id, provider:payload.provider, model:payload.model,region:payload.region,status:'running', time:Date.now(), floor:t.chat.indexOf(t.m)+1,message:'已提交'});
     lastSubmit=Date.now();
     const deadline=Date.now()+30*60*1000;
     let data;
     while(Date.now()<deadline) {
         data=await request('/jobs/'+encodeURIComponent(job.id));
-        notify('视频任务：'+(data.message || data.status)+'\n任务 ID：'+job.id);
-        if(data.status==='done') break;
+        rememberCloud(job.id,data);
+        if(data.remoteUrl&&!data.path)showVideo(data.remoteUrl,null);
+        notify('视频任务：'+(data.message || data.status)+(data.providerRequestId?'\n服务商任务 ID：'+data.providerRequestId:''));
+        if(['done','remote'].includes(data.status)) break;
         if(['error','interrupted'].includes(data.status)) throw Error(data.message||'视频任务中断，请勿直接重复提交。');
         await sleep(3500);
+    }
+    if(data?.status==='remote'){
+        saveHistory({id:job.id,status:'remote',...cloudFields(data),message:data.message});
+        showVideo(data.remoteUrl,null);
+        notify(data.message+' 任务记录中可恢复下载。');return;
     }
     if(data?.status!=='done') throw Error('等待超时。请检查云端请求记录，不要直接重复付费提交。');
     const relative=data.path;
@@ -793,11 +876,12 @@ function setSeqMessage(msg,error=false){
 }
 async function pollSequence(endpoint,payload,target,title){
     const job=await request(endpoint,payload);activeJob=job.id;lastSubmit=Date.now();
-    saveHistory({id:job.id,kind:'sequence',provider:payload.provider||'merge',model:title,status:'running',time:Date.now(),message:'已提交',floor:target?target.chat.indexOf(target.m)+1:null,clips:[]});
+    saveHistory({id:job.id,kind:'sequence',provider:payload.provider||'merge',model:title,region:payload.region,status:'running',time:Date.now(),message:'已提交',floor:target?target.chat.indexOf(target.m)+1:null,clips:[]});
     const deadline=Date.now()+Math.max(45*60000,(payload.shots?.length||1)*40*60000);
     let data;
     while(Date.now()<deadline){
-        data=await request('/jobs/'+encodeURIComponent(job.id));renderSeqProgress(data);
+        data=await request('/jobs/'+encodeURIComponent(job.id));rememberCloud(job.id,data);renderSeqProgress(data);
+        if(data.remoteUrl&&!data.path)showVideo(data.remoteUrl,null);
         const row=historyRows().find(x=>x.id===job.id);
         if(row){
             const clips=(data.parts||[]).map(x=>({path:x.path,duration:x.duration,index:x.index}));
@@ -809,7 +893,7 @@ async function pollSequence(endpoint,payload,target,title){
     }
     const parts=(data?.parts||[]).map(x=>({path:x.path,duration:x.duration,index:x.index}));
     if(data?.status!=='done'){
-        saveHistory({id:job.id,kind:'sequence',status:data?.status==='interrupted'?'interrupted':'error',clips:parts,message:data?.message||'等待超时；检查云端任务记录'});
+        saveHistory({id:job.id,kind:'sequence',status:data?.status==='interrupted'?'interrupted':'error',...cloudFields(data),clips:parts,message:data?.message||'等待超时；检查云端任务记录'});
         renderClipPool();throw Error((data?.message||'等待超时。已生成片段仍保存于本地。')+(data?.storageWarning?'；存储失败，请立即下载片段':''));
     }
     const relative=data.path;if(typeof relative!=='string'||!/^\/videos\/[a-f0-9]{32}\.(mp4|webm|mov)$/i.test(relative))throw Error('未返回有效长视频。');
@@ -832,10 +916,11 @@ function showSequence(url,path){
 async function refreshSequenceJob(id){
     try{
         const data=await request('/jobs/'+encodeURIComponent(id));
-        const values={id,status:data.status,message:data.message||'',clips:(data.parts||[]).map(x=>({path:x.path,duration:x.duration,index:x.index}))};
+        const values={id,status:data.status,...cloudFields(data),message:data.message||'',clips:(data.parts||[]).map(x=>({path:x.path,duration:x.duration,index:x.index}))};
         if(data.status==='done'&&data.path){await browserEngine.videoUrl(data.path);values.localPath=data.path;values.duration=data.duration;}
         saveHistory(values);renderSeqProgress(data);renderClipPool();
         if(values.localPath){const url=browserEngine.cachedUrl(values.localPath);showVideo(url,values.localPath);showSequence(url,values.localPath);}
+        else if(data.remoteUrl)showVideo(data.remoteUrl,null);
         switchTab(historyRows().find(x=>x.id===id)?.kind==='sequence'?'sequence':'work');setSeqMessage(data.message||'任务状态已更新');
     }catch(e){setSeqMessage(String(e.message||e),true);}
 }
@@ -889,14 +974,21 @@ function saveHistory(obj){
 }
 function safeVideo(url){
     if(!url)return null;
-    if(browserEngine.ownsUrl(url))return url;
+    if(browserEngine.ownsUrl(url)||browserEngine.ownsRemote(url))return url;
     try {
         const u=new URL(url,location.href);
         if(u.origin===location.origin&&u.protocol!=='blob:'&&!u.pathname.startsWith('/api/plugins/st-video-director/'))return u.href;
     }catch{}
     return null;
 }
-function rowMedia(row){return browserEngine.cachedUrl(row.localPath)||safeVideo(row.url);}
+function rowMedia(row){return browserEngine.cachedUrl(row.localPath)||safeVideo(row.url)||browserEngine.remoteUrl(row.id);}
+function mediaLink(a,url,path){
+    const remote=browserEngine.ownsRemote(url)&&!browserEngine.ownsUrl(url);
+    a.href=url;
+    a.target='_blank';a.rel='noopener noreferrer';
+    if(remote){a.removeAttribute('download');a.textContent='打开原视频';}
+    else{a.download=path?'stvb-'+path.split('/').pop():'stvb-video';a.textContent='下载';}
+}
 async function hydrateHistory(){
     const paths=new Set(historyRows().flatMap(r=>[r.localPath,...(r.clips||[]).map(c=>c.path)]).filter(Boolean));
     await Promise.all([...paths].map(p=>browserEngine.videoUrl(p).catch(()=>null)));
@@ -904,10 +996,15 @@ async function hydrateHistory(){
 }
 function showVideo(url,path){
     const safe=safeVideo(url); if(!safe)return;
-    const player=$id('preview');player.src=safe;player.hidden=false;
-    $id('empty').hidden=true;$id('download').href=safe;$id('download').download=path?'stvb-'+path.split('/').pop():'stvb-video';$id('download').hidden=false;
+    const player=$id('preview'),remote=browserEngine.ownsRemote(safe);
+    player.removeAttribute('crossorigin'); // Remote playback does not read video pixels or audio samples.
+    if(player.getAttribute('src')!==safe){player.src=safe;}
+    player.hidden=false;
+    $id('empty').hidden=true;mediaLink($id('download'),safe,path);$id('download').hidden=false;
+    $id('remote-preview-note').hidden=!remote;
+    if(remote)$id('remote-preview-note').textContent='官方视频直播放：若播放器无法加载，点击「打开原视频」。本地合成需先下载或导入文件。';
 }
-const providerNames={google:'Gemini Omni',fal:'FAL.AI',minimax:'MiniMax 官方',merge:'网页合成'};
+const providerNames={google:'Gemini Omni',fal:'FAL.AI',minimax:'MiniMax 官方',merge:'网页合成',import:'本地导入'};
 function updateProvider(){
     const s=settings();
     const fingerprint=JSON.stringify([s.provider,modelFor(s),...Object.values(regionFor(s))]);
@@ -952,19 +1049,22 @@ function renderHistory(){
     const rows=historyRows(), list=$id('history-list'), gallery=$id('gallery-list');
     list.replaceChildren();gallery.replaceChildren();
     $id('history-count').textContent=String(rows.length);
-    const done=rows.filter(x=>x.status==='done'&&rowMedia(x));
+    const done=rows.filter(x=>['done','remote','error'].includes(x.status)&&rowMedia(x));
     $id('gallery-count').textContent=String(done.length);
     if(!rows.length)list.append(createEl('div','stvb-empty-list','暂无任务记录。生成视频后，任务状态会自动出现在这里。'));
     const filter=$id('history-filter')?.value||'all';
-    const shown=filter==='all'?rows:rows.filter(x=>filter==='active'?['running','interrupted'].includes(x.status):x.status===filter);
+    const shown=filter==='all'?rows:rows.filter(x=>filter==='active'?['running','interrupted'].includes(x.status):filter==='done'?['done','remote'].includes(x.status):x.status===filter);
     if(rows.length&&!shown.length)list.append(createEl('div','stvb-empty-list','没有符合筛选条件的记录。'));
     for(const x of shown){
         const tr=createEl('div','stvb-history-row');
         const info=createEl('div','stvb-history-info');
         info.append(createEl('strong','',(providerNames[x.provider]||'视频模型')+(x.kind==='sequence'?' · 长视频':'')),createEl('span','stvb-small',new Date(x.time||Date.now()).toLocaleString('zh-CN')+(x.floor?' · 第 '+x.floor+' 楼':'')),createEl('span','stvb-history-message',x.message||''));
-        const badge=createEl('span','stvb-job-state',({running:'处理中',done:'已完成',error:'失败',interrupted:'待确认'})[x.status]||'未知');badge.dataset.state=x.status;
+        if(x.provider==='minimax'&&recoveryTaskId(x))info.append(createEl('span','stvb-small','服务商任务 ID：'+recoveryTaskId(x)));
+        const badge=createEl('span','stvb-job-state',({running:'处理中',done:'已完成',remote:'仅远程',error:'失败',interrupted:'待确认'})[x.status]||'未知');badge.dataset.state=x.status;
         tr.append(info,badge);
-        if(['running','interrupted','error'].includes(x.status)){
+        if(x.provider==='minimax'&&x.status!=='running'){
+            const b=createEl('button','stvb-btn stvb-btn-small','恢复任务');b.type='button';b.onclick=()=>fillRecovery(x);tr.append(b);
+        }else if(['running','interrupted','error'].includes(x.status)){
             const refresh=createEl('button','stvb-btn stvb-btn-small','查询');refresh.type='button';refresh.onclick=()=>refreshSequenceJob(x.id);tr.append(refresh);
         }
         if(rowMedia(x)){
@@ -975,12 +1075,72 @@ function renderHistory(){
     if(!done.length)gallery.append(createEl('div','stvb-empty-list','暂无生成的视频。完成后可在这里播放和下载文件。'));
     for(const x of done){
         const card=createEl('article','stvb-gallery-card'),v=createEl('video','');
-        v.controls=true;v.preload='none';v.src=rowMedia(x);
+        v.controls=true;v.preload='none';v.playsInline=true;v.src=rowMedia(x);
         const info=createEl('div','stvb-gallery-info');
         info.append(createEl('strong','',providerNames[x.provider]||'视频'),createEl('span','stvb-small',new Date(x.time||Date.now()).toLocaleDateString('zh-CN')));
-        const a=createEl('a','stvb-btn stvb-btn-small','下载');a.href=rowMedia(x);a.download='stvb-'+(x.localPath?.split('/').pop()||'video');
+        const a=createEl('a','stvb-btn stvb-btn-small','下载');mediaLink(a,rowMedia(x),x.localPath);
         card.append(v,info,a);gallery.append(card);
     }
+}
+async function fillRecovery(row){
+    if(busy)return;
+    switchTab('history');
+    $id('recover-region').value=row.region||settings().minimaxRegion;
+    let taskId=recoveryTaskId(row);
+    if(!taskId){
+        try{
+            const data=await request('/jobs/'+encodeURIComponent(row.id));rememberCloud(row.id,data);
+            taskId=data.providerRequestId||'';$id('recover-region').value=data.region||row.region||settings().minimaxRegion;
+        }catch{}
+    }
+    $id('recover-id').value=taskId;
+    $id('recover-status').textContent=taskId?'已填入任务 ID，确认地区后点击查询并恢复。':'此记录尚无可用任务 ID，请从官方平台复制。';
+    $id('recover-id').focus();
+}
+async function recoverAction(mode){
+    if(busy)return;
+    const region=$id('recover-region').value,taskId=$id('recover-id').value.trim(),status=$id('recover-status');
+    const updateStatus=message=>{status.textContent=message;};
+    setBusy(true);
+    try{
+        let result;
+        if(mode==='recover'){
+            result=await request('/recover',{provider:'minimax',region,taskId});
+        }else if(mode==='link'){
+            result=await request('/remote-link',{region,taskId,url:$id('recover-url').value.trim()});
+            $id('recover-url').value='';
+        }else if(mode==='import'){
+            const file=$id('recover-file').files?.[0];
+            if(!file)throw Error('请先选择已下载的视频文件');
+            const type=file.type||(/\.mp4$/i.test(file.name)?'video/mp4':/\.webm$/i.test(file.name)?'video/webm':/\.mov$/i.test(file.name)?'video/quicktime':'');
+            if(!type)throw Error('支持 MP4、WebM 和 MOV 视频文件');
+            if(file.size>150*1024*1024)throw Error('本地视频不得超过 150MB');
+            result=await request('/import-video',{blob:file.type===type?file:new Blob([file],{type})});
+            $id('recover-file').value='';
+        }else return;
+        activeJob=result.id;
+        saveHistory({id:result.id,kind:'recovered',provider:mode==='import'?'import':'minimax',region:mode==='import'?undefined:region,serviceTaskId:mode==='import'?'':taskId,status:'running',time:Date.now(),message:'正在恢复已有视频'});
+        const deadline=Date.now()+30*60000;let data,shownRemote=false;
+        while(Date.now()<deadline){
+            data=await request('/jobs/'+encodeURIComponent(result.id));rememberCloud(result.id,data);
+            updateStatus(data.message||data.status);
+            if(data.remoteUrl&&!data.path){showVideo(data.remoteUrl,null);if(!shownRemote){switchTab('work');shownRemote=true;}notify(data.message||'已获取官方视频链接');}
+            if(['done','remote','error','interrupted'].includes(data.status))break;
+            await sleep(3500);
+        }
+        const terminal=data?.status;
+        if(!['done','remote'].includes(terminal)){
+            const message=data?.message||'查询等待超时，请稍后恢复同一个任务';
+            saveHistory({id:result.id,status:terminal==='error'?'error':'interrupted',...cloudFields(data),message});
+            throw Error(message);
+        }
+        const localPath=data.path||null;
+        const url=localPath?await browserEngine.videoUrl(localPath):data.remoteUrl;
+        saveHistory({id:result.id,status:terminal,model:data.model||'已有视频',localPath,...cloudFields(data),message:data.message});
+        if(url){showVideo(url,localPath);switchTab('work');}
+        renderClipPool();updateStatus(data.message);notify(data.message);
+    }catch(e){updateStatus(String(e.message||e));notify(String(e.message||e),true);}
+    finally{activeJob=null;setBusy(false);}
 }
 const PRESET_KEYS=['provider','googleModel','falModel','minimaxRegion','minimaxModel','minimaxResolution','minimaxRatio','minimaxAudio','options','style','singleSeconds','promptTokens','sequenceCount','sequenceSeconds','sequenceReference','directorRules'];
 function presetSnapshot(s=settings()){return Object.fromEntries(PRESET_KEYS.map(k=>[k,s[k]]));}
@@ -1163,7 +1323,7 @@ function mount() {
             <button type="button" role="tab" data-tab="history"><i class="fa-solid fa-clock-rotate-left"></i><span>任务记录</span><small id="stvb-history-count">0</small></button>
             <button type="button" role="tab" data-tab="settings"><i class="fa-solid fa-sliders"></i><span>设置</span></button>
           </nav>
-          <div class="stvb-side-bottom"><span id="stvb-connection" data-connected="false">网页引擎初始化</span><span class="stvb-small">v1.5.4</span></div>
+          <div class="stvb-side-bottom"><span id="stvb-connection" data-connected="false">网页引擎初始化</span><span class="stvb-small">v1.5.5</span></div>
         </header>
         <main class="stvb-main">
           <header class="stvb-header"><div><h2 id="stvb-page-title">生成工作台</h2></div><div class="stvb-header-actions"><span id="stvb-status-mini">就绪</span><button type="button" class="stvb-icon-btn" id="stvb-theme" aria-label="切换主题"></button><button type="button" class="stvb-icon-btn" id="stvb-close" aria-label="关闭"><i class="fa-solid fa-xmark"></i></button></div></header>
@@ -1187,8 +1347,9 @@ function mount() {
                   </div>
                 </div>
                 <div class="stvb-card stvb-preview-card">
-                  <div class="stvb-section-title"><strong>视频预览</strong><a id="stvb-download" class="stvb-link" target="_blank" rel="noopener" hidden><i class="fa-solid fa-download"></i> 下载</a></div>
+                  <div class="stvb-section-title"><strong>视频预览</strong><button type="button" class="stvb-link" id="stvb-recover-open">恢复任务</button><a id="stvb-download" class="stvb-link" target="_blank" rel="noopener noreferrer" hidden><i class="fa-solid fa-download"></i> 下载</a></div>
                   <div class="stvb-screen"><div id="stvb-empty"><span class="stvb-viewfinder"><i class="fa-solid fa-film"></i></span><strong>等待生成</strong><small>视频完成后将在这里播放</small></div><video id="stvb-preview" controls preload="metadata" playsinline hidden></video></div>
+                  <div class="stvb-hint" id="stvb-remote-preview-note" hidden></div>
                   <div class="stvb-status-heading"><span class="stvb-pulse"></span> 任务状态</div><div id="stvb-status" role="status" aria-live="polite">请在渠道方案中粘贴 API Key，再测试连接。</div>
                 </div>
               </div>
@@ -1284,7 +1445,24 @@ function mount() {
               <details class="stvb-card stvb-fold" open><summary>导演偏好</summary><label class="stvb-field">自定义提示词要求<textarea id="stvb-directorRules" rows="4" maxlength="1500" placeholder="例如：保持镜头方向一致，不随意换装，动作自然，减少突然切镜。"></textarea></label><div class="stvb-hint">保存后在下一次提取或规划时生效。</div></details>
             </section>
             <section data-tab-view="gallery" role="tabpanel" hidden><div id="stvb-gallery-list" class="stvb-gallery"></div></section>
-            <section data-tab-view="history" role="tabpanel" hidden><div class="stvb-list-head"><span>最近 40 条视频任务</span><select id="stvb-history-filter" aria-label="筛选任务状态"><option value="all">全部</option><option value="active">处理中 / 待确认</option><option value="done">已完成</option><option value="error">失败</option></select><button type="button" class="stvb-btn" id="stvb-clear">清空已结束记录</button></div><div class="stvb-card" id="stvb-history-list"></div></section>
+            <section data-tab-view="history" role="tabpanel" hidden>
+              <div class="stvb-card stvb-settings-card stvb-recovery">
+                <h3><i class="fa-solid fa-rotate-right"></i> 恢复 MiniMax 已有任务</h3>
+                <div class="stvb-two-fields">
+                  <label class="stvb-field">API 地区<select id="stvb-recover-region"><option value="cn">中国站</option><option value="global">国际站</option></select></label>
+                  <label class="stvb-field">服务商任务 ID<input id="stvb-recover-id" maxlength="128" spellcheck="false" placeholder="粘贴 MiniMax task_id"></label>
+                </div>
+                <div class="stvb-action-line"><button type="button" class="stvb-btn stvb-primary" id="stvb-recover-run">查询并恢复</button><span class="stvb-hint">只查询已有任务，不提交生成。请先保存对应地区的 API Key。</span></div>
+                <details class="stvb-card stvb-fold"><summary>手动播放官方链接 / 导入已下载片段</summary>
+                  <label class="stvb-field">官方 content.url<input id="stvb-recover-url" type="url" maxlength="16384" spellcheck="false" placeholder="粘贴 MiniMax 查询返回的完整 CDN 视频链接"></label>
+                  <button type="button" class="stvb-btn" id="stvb-recover-play">直接播放链接</button>
+                  <p class="stvb-hint">链接不写入聊天或扩展设置；过期后需重新查询。若 CDN 禁止网页下载，先在新标签页下载，再导入。</p>
+                  <label class="stvb-field">本地视频（MP4、WebM、MOV，最大 150 MB）<input id="stvb-recover-file" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"></label>
+                  <button type="button" class="stvb-btn" id="stvb-recover-import">导入视频库 / 片段池</button>
+                </details>
+                <p id="stvb-recover-status" class="stvb-hint" role="status">可恢复旧版任务，或使用从官方查询页面获得的视频链接。</p>
+              </div>
+              <div class="stvb-list-head"><span>最近 40 条视频任务</span><select id="stvb-history-filter" aria-label="筛选任务状态"><option value="all">全部</option><option value="active">处理中 / 待确认</option><option value="done">已完成</option><option value="error">失败</option></select><button type="button" class="stvb-btn" id="stvb-clear">清空已结束记录</button></div><div class="stvb-card" id="stvb-history-list"></div></section>
             <section data-tab-view="settings" role="tabpanel" hidden>
               <div class="stvb-card stvb-settings-card">
                 <h3>剧情与提示词</h3>
@@ -1329,6 +1507,16 @@ function mount() {
     $id('floorButtons').addEventListener('change',renderFloorButtons);
     dialog.addEventListener('click',e=>{if(e.target===dialog)closeStudio();});
     dialog.addEventListener('close',()=>{for(const v of dialog.querySelectorAll('video'))v.pause();for(const provider of ['google','fal','minimax']){const el=$id(provider+'-key');el.value='';el.type='password';$id(provider+'-show').textContent='显示';}});
+    $id('recover-region').value=settings().minimaxRegion;
+    $id('recover-open').onclick=()=>{switchTab('history');$id('recover-id').focus();};
+    $id('recover-run').onclick=()=>recoverAction('recover');
+    $id('recover-play').onclick=()=>recoverAction('link');
+    $id('recover-import').onclick=()=>recoverAction('import');
+    $id('preview').addEventListener('error',()=>{
+        if(browserEngine.ownsRemote($id('preview').getAttribute('src'))){
+            $id('remote-preview-note').hidden=false;$id('remote-preview-note').textContent='官方视频链接无法在播放器加载（可能过期或受 CDN 限制）。请点击「打开原视频」，或恢复任务获取新链接。';
+        }
+    });
     $id('history-filter').onchange=renderHistory;
     $id('clear').onclick=()=>{if(confirm('清空已结束的任务记录及视频库条目？不会删除浏览器保存的视频数据。')){settings().history=historyRows().filter(x=>['running','interrupted'].includes(x.status));ctx().saveSettingsDebounced();renderHistory();}};
     for(const provider of ['google','fal','minimax']){

@@ -254,3 +254,8 @@
 #stvb-studio .stvb-submit-card .stvb-hint{margin:0}
 #stvb-studio .stvb-provider-icon.minimax{background:#21483f;color:#89e7c4}
 @media(max-width:600px){#stvb-studio .stvb-provider-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+#stvb-studio .stvb-job-state[data-state=remote]{color:#79cbb6}
+#stvb-studio .stvb-history-row{flex-wrap:wrap}
+#stvb-studio .stvb-recovery .stvb-fold{margin-top:14px}
+#stvb-studio .stvb-recovery>h3 i{color:var(--accent);margin-right:5px}
+#stvb-studio #stvb-remote-preview-note{padding:9px 0;color:var(--muted);line-height:1.55}
