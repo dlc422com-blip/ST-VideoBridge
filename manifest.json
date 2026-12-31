@@ -1,0 +1,11 @@
+{
+  "display_name": "剧情视频 · 影幕工作台",
+  "loading_order": 80,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Donglin / ChatGPT",
+  "version": "1.5.4",
+  "homePage": "https://github.com/donglinchen422-cyber/-ST-VideoBridge"
+}
